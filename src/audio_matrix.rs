@@ -1,0 +1,146 @@
+use crate::audio;
+use crate::genetic::Evolver;
+use rand::{random, random_range};
+
+const IMPULSE_LEN: usize = 2048;
+
+#[derive(Debug)]
+pub struct AudioMatrix {
+    weights: Vec<Vec<f32>>,
+    delay: usize,
+}
+
+impl AudioMatrix {
+    pub fn new(input: &Vec<f32>) -> Self {
+        let peak = audio::find_peak(input);
+        dbg!(&peak);
+        let s = Self {
+            delay: peak.loc,
+            weights: vec![vec![peak.value]],
+        };
+        s.grow()
+    }
+
+    pub fn gen_impulse(&self) -> Result<Vec<f32>, ()> {
+        self.process(std::iter::once(1.0).chain(std::iter::repeat_n(0.0, IMPULSE_LEN - 1)))
+    }
+
+    fn process(&self, input: impl Iterator<Item = f32>) -> Result<Vec<f32>, ()> {
+        let mut accum = vec![0.0_f32; self.weights.len() - 1];
+        let mut output = vec![];
+        for samp in input {
+            let mut next_accum: Vec<f32> = vec![];
+            accum.push(samp);
+            for y in 0..self.weights.len() {
+                let mut sum = 0.0;
+                for x in 0..self.weights.len() {
+                    sum += self.weights[y][x] * accum[x];
+                }
+                next_accum.push(sum);
+            }
+            if next_accum[0].abs() > 20.0 {
+                // detected runaway
+                return Err(());
+            }
+            output.push(next_accum[0]);
+            accum.clear();
+            for i in 1..next_accum.len() {
+                accum.push(next_accum[i]);
+            }
+        }
+        Ok(output)
+    }
+
+    pub fn filter_and_conv(&self, input: &Vec<f32>) -> Result<Vec<f32>, ()> {
+        let filtered = self.gen_impulse()?;
+        let conv = audio::convolute(&filtered, input);
+        Ok(conv)
+    }
+}
+
+impl Evolver for AudioMatrix {
+    type Input = Vec<f32>;
+
+    fn breed(&self, other: &Self, weight: f32) -> Self {
+        AudioMatrix {
+            weights: self
+                .weights
+                .iter()
+                .enumerate()
+                .map(|(i, row)| {
+                    row.iter()
+                        .zip(other.weights[i].iter())
+                        .map(|(a, b)| a + weight * (b - a))
+                        .collect()
+                })
+                .collect(),
+            delay: self.delay,
+        }
+    }
+
+    fn mutate(&self, rem: f32) -> Self {
+        let mut weights = self.weights.clone();
+        let rand = || ((random::<f32>() - 0.5) * 2.0) * rem / 10.0;
+        for _ in 0..3 {
+            let x = random_range(0..self.weights.len());
+            let y = random_range(0..self.weights.len());
+            weights[y][x] += rand();
+        }
+        Self {
+            weights,
+            delay: self.delay,
+        }
+        // let exp = self.weights.len() as f32;
+        // let rand = || ((random::<f32>() - 0.5) * 2.0).powf(exp) * rem / 20.0;
+        // AudioMatrix {
+        //     weights: self
+        //         .weights
+        //         .iter()
+        //         .map(|row| row.iter().map(|w| w + rand()).collect())
+        //         .collect(),
+        //     delay: self.delay,
+        // }
+    }
+
+    fn grow(&self) -> Self {
+        //     I
+        // O [ 1 ]
+        // -->
+        //     A B I   --> Switch Input to last row
+        // O [ X 0 0 ] --> Append zeros
+        // A [ 0 0 1 ] --> Append one to end of len-2
+        // B [ 0 0 0 ]
+        //
+        let len = self.weights.len() + 2;
+        let mut weights = self.weights.clone();
+        for w in weights.iter_mut() {
+            w.push(0.0);
+            w.push(0.0);
+        }
+        weights.push(vec![0.0; len]);
+        weights.push(vec![0.0; len]);
+        weights[len - 2][len - 1] = 1.0;
+
+        AudioMatrix {
+            weights,
+            delay: self.delay + 1,
+        }
+    }
+
+    fn remainder(&self, input: &Self::Input) -> Result<f32, ()> {
+        let conv = self.filter_and_conv(input)?;
+        let mut rem = 0.0;
+        let peak = conv[self.delay].abs();
+        if peak == 0.0 {
+            return Err(());
+        }
+
+        for (i, samp) in conv.iter().enumerate() {
+            let dist = ((i as f32) - (self.delay as f32)).abs();
+            if i != self.delay {
+                rem += samp.abs() / peak / dist;
+            }
+        }
+        Ok(rem)
+    }
+}
