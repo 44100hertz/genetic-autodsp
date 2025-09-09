@@ -30,7 +30,7 @@ pub fn convolute(buf: &Vec<f32>, kernel: &Vec<f32>) -> Vec<f32> {
         let mut sum = 0.0_f32;
         for j in 0..kernel.len() {
             if i >= j {
-                sum += kernel[j] * buf.get(buf.len() - i + j - 1).unwrap_or(&0.0_f32);
+                sum += kernel[j] * buf[buf.len() - i + j - 1];
             }
         }
         out[i] = sum;
