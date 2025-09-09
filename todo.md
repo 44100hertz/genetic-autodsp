@@ -1,0 +1,5 @@
+ - Add SDL2 integration so that clicks from mic can be used as direct error function input
+ - Optimize: reducing allocations will likely speed filter matrix
+ - Optimize: find fast convolution library, or possibly SIMD
+ - Add ability to optimize for multiple outputs
+ - Add ability to process audio files or live input
