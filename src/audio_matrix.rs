@@ -1,8 +1,11 @@
 use crate::audio;
 use crate::genetic::Evolver;
 use rand::{random, random_range};
+use rustfft::{Fft, FftDirection, algorithm::Radix4, num_complex::Complex};
 
-const IMPULSE_LEN: usize = 2048;
+const IMPULSE_LEN: usize = 512;
+const SRATE: f32 = 44100.0;
+const PHASE_WEIGHT: f32 = 1.0;
 
 #[derive(Debug)]
 pub struct AudioMatrix {
@@ -21,11 +24,11 @@ impl AudioMatrix {
         s.grow()
     }
 
-    pub fn gen_impulse(&self) -> Result<Vec<f32>, ()> {
+    pub fn gen_impulse(&self) -> Vec<f32> {
         self.process(std::iter::once(1.0).chain(std::iter::repeat_n(0.0, IMPULSE_LEN - 1)))
     }
 
-    fn process(&self, input: impl Iterator<Item = f32>) -> Result<Vec<f32>, ()> {
+    fn process(&self, input: impl Iterator<Item = f32>) -> Vec<f32> {
         let mut accum = vec![0.0_f32; self.weights.len() - 1];
         let mut output = vec![];
         for samp in input {
@@ -38,23 +41,19 @@ impl AudioMatrix {
                 }
                 next_accum.push(sum);
             }
-            if next_accum[0].abs() > 20.0 {
-                // detected runaway
-                return Err(());
-            }
             output.push(next_accum[0]);
             accum.clear();
             for i in 1..next_accum.len() {
                 accum.push(next_accum[i]);
             }
         }
-        Ok(output)
+        output
     }
 
-    pub fn filter_and_conv(&self, input: &Vec<f32>) -> Result<Vec<f32>, ()> {
-        let filtered = self.gen_impulse()?;
+    pub fn filter_and_conv(&self, input: &Vec<f32>) -> Vec<f32> {
+        let filtered = self.gen_impulse();
         let conv = audio::convolute(&filtered, input);
-        Ok(conv)
+        conv
     }
 }
 
@@ -80,11 +79,13 @@ impl Evolver for AudioMatrix {
 
     fn mutate(&self, rem: f32) -> Self {
         let mut weights = self.weights.clone();
-        let rand = || ((random::<f32>() - 0.5) * 2.0) * rem / 10.0;
-        for _ in 0..3 {
-            let x = random_range(0..self.weights.len());
-            let y = random_range(0..self.weights.len());
-            weights[y][x] += rand();
+        let rand =
+            |v| v + ((random::<f32>() - 0.5) * 2.0) * rem / 1.2_f32.powf(self.weights.len() as f32);
+        let l = self.weights.len();
+        for y in 0..l {
+            for x in 0..l {
+                weights[y][x] = rand(weights[y][x]);
+            }
         }
         Self {
             weights,
@@ -127,20 +128,52 @@ impl Evolver for AudioMatrix {
         }
     }
 
-    fn remainder(&self, input: &Self::Input) -> Result<f32, ()> {
-        let conv = self.filter_and_conv(input)?;
-        let mut rem = 0.0;
-        let peak = conv[self.delay].abs();
-        if peak == 0.0 {
-            return Err(());
-        }
+    // fn remainder(&self, input: &Self::Input) -> Result<f32, ()> {
+    //     let conv = self.filter_and_conv(input)?;
+    //     let mut rem = 0.0;
+    //     let peak = conv[self.delay].abs();
+    //     if peak == 0.0 {
+    //         return Err(());
+    //     }
 
-        for (i, samp) in conv.iter().enumerate() {
-            let dist = ((i as f32) - (self.delay as f32)).abs();
-            if i != self.delay {
-                rem += samp.abs() / peak / dist;
+    //     for (i, samp) in conv.iter().enumerate() {
+    //         let dist = ((i as f32) - (self.delay as f32)).abs();
+    //         if i != self.delay {
+    //             rem += samp.abs() / peak / dist;
+    //         }
+    //     }
+    //     Ok(rem)
+    // }
+    //
+    fn remainder(&self, input: &Self::Input) -> f32 {
+        let conv = self.filter_and_conv(input);
+        let fft = Radix4::new(IMPULSE_LEN, FftDirection::Forward);
+
+        let freqs = {
+            let mut buffer: Vec<Complex<f32>> = conv
+                .iter()
+                .map(|v| Complex {
+                    re: *v,
+                    im: 0.0_f32,
+                })
+                .take(IMPULSE_LEN)
+                .collect();
+            fft.process(&mut buffer);
+            buffer
+        };
+
+        let mut rem = 0.0;
+        for i in 1..freqs.len() {
+            let freq = SRATE / (IMPULSE_LEN as f32) * (i as f32) / 2.0;
+            let weight = (audio::a_weight(freq) + 100.0) / 200.0 / IMPULSE_LEN as f32;
+            let (r, theta) = freqs[i].to_polar();
+            if r.is_nan() {
+                rem += 50.0 * weight;
+            } else {
+                rem += weight * (r - 5.0).abs();
+                rem += PHASE_WEIGHT * weight * (theta).abs() / std::f32::consts::PI / 2.0;
             }
         }
-        Ok(rem)
+        rem
     }
 }

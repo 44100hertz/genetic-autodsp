@@ -12,9 +12,7 @@ pub trait Evolver {
     // After a certain number of gens, we can add parameters
     fn grow(&self) -> Self;
     // Aka "Error".
-    // Returns an f64 if there can be an error function.
-    // Or a nil if the judge hit some rejection criteria.
-    fn remainder(&self, input: &Self::Input) -> Result<f32, ()>;
+    fn remainder(&self, input: &Self::Input) -> f32;
 }
 
 pub fn evolve<T: Evolver>(
@@ -54,25 +52,16 @@ impl<T: Evolver> GeneticAlgorithm<T> {
             input,
             peak_remainder: 0.0,
         };
-        s.pool.push(
-            s.new_entry(adam)
-                .expect("Default value must pass rejection criteria."),
-        );
+        s.pool.push(s.new_entry(adam));
         s.peak_remainder = s.pool[0].remainder;
         s
     }
 
-    fn new_entry(&self, val: T) -> Result<PoolEntry<T>, ()> {
-        match val.remainder(&self.input) {
-            Ok(remainder) => Ok(PoolEntry {
-                entry: val,
-                remainder,
-            }),
-            // Err(err) => Err(err),
-            Err(_) => Ok(PoolEntry {
-                entry: val,
-                remainder: 500.0,
-            }),
+    fn new_entry(&self, val: T) -> PoolEntry<T> {
+        let remainder = val.remainder(&self.input);
+        PoolEntry {
+            entry: val,
+            remainder,
         }
     }
 
@@ -89,61 +78,55 @@ impl<T: Evolver> GeneticAlgorithm<T> {
     }
 
     fn generation(&mut self) -> f32 {
-        let (total_rem, min_rem) = self.pool.iter().fold((0.0_f32, f32::MAX), |(sum, min), p| {
-            (sum + p.remainder, min.min(p.remainder))
-        });
-        let last_avg = total_rem / self.pool.len() as f32;
-        let top_quarter = min_rem * 1.5;
-
-        // clear out the existing pool, filter down to top entries
         let mut last_pool: Vec<PoolEntry<T>> = vec![];
         std::mem::swap(&mut self.pool, &mut last_pool);
-        let top_pool: Vec<_> = last_pool
-            .into_iter()
-            .filter(|p| p.remainder <= top_quarter)
-            .collect();
-        let rep_count = self.max_pool / top_pool.len();
+        last_pool.sort_by_key(|a| {
+            if a.remainder.is_nan() {
+                100000
+            } else {
+                (a.remainder * 99999.0) as i32
+            }
+        });
+        let random_index = || {
+            let r = random_range(0..last_pool.len());
+            r >> random_range(0..4)
+        };
 
         println!(" -- New Generation -- ");
-        println!("average remainder {}", last_avg,);
-        println!("best remainder    {}", min_rem,);
-        println!("top pool          {}", top_pool.len());
+        println!(
+            "median remainder  {}",
+            last_pool[last_pool.len() / 2].remainder
+        );
+        println!("best remainder    {}", last_pool[0].remainder);
         println!("mutating and calc'ing remainders...");
 
         let mut min_rem = f32::MAX;
-        for i in 0..top_pool.len() {
-            let mut j = 0;
-            while j < rep_count {
-                let mutated = if top_pool.len() > 1 && random_bool(0.1) {
-                    let (bred, remainder) = self.breed(&top_pool, i);
+        self.pool = (0..self.max_pool)
+            .map(|_| {
+                let i = random_index();
+                let mutated = if last_pool.len() > 1 && random_bool(0.5) {
+                    let j = random_index();
+                    let (bred, remainder) = self.breed(&last_pool[i], &last_pool[j]);
                     bred.mutate(remainder)
                 } else {
-                    let remainder = top_pool[i].remainder;
-                    top_pool[i].entry.mutate(remainder)
+                    let remainder = last_pool[i].remainder;
+                    last_pool[i].entry.mutate(remainder)
                 };
-                match self.new_entry(mutated) {
-                    Ok(result) => {
-                        min_rem = result.remainder.min(min_rem);
-                        j += 1;
-                        self.pool.push(result);
-                    }
-                    Err(_) => {}
-                }
-            }
-        }
+                let entry = self.new_entry(mutated);
+                min_rem = entry.remainder.min(min_rem);
+                entry
+            })
+            .collect();
 
         println!("best remainder: {}", min_rem);
         min_rem
     }
 
     // returns minimum rem. of both inputs.
-    fn breed(&self, top_pool: &Vec<PoolEntry<T>>, i: usize) -> (T, f32) {
-        let rand_i = (i + random_range(0..top_pool.len() - 1)) % top_pool.len();
+    fn breed(&self, a: &PoolEntry<T>, b: &PoolEntry<T>) -> (T, f32) {
         let cross_factor = random::<f32>() / 2.0 + 0.25;
-        let bred = top_pool[i]
-            .entry
-            .breed(&top_pool[rand_i].entry, cross_factor);
-        return (bred, top_pool[i].remainder.min(top_pool[rand_i].remainder));
+        let bred = a.entry.breed(&b.entry, cross_factor);
+        return (bred, a.remainder.min(b.remainder));
     }
 
     fn best(self) -> T {
