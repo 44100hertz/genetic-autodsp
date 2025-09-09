@@ -1,22 +1,18 @@
 use crate::audio;
-use crate::genetic::Evolver;
+use crate::genetic::{Evolver, Remainder};
+use no_denormals::no_denormals;
 use rand::random;
 use rustfft::{Fft, FftDirection, algorithm::Radix4, num_complex::Complex};
+use std::f32::consts::PI;
 
-const IMPULSE_LEN: usize = 512;
+const IMPULSE_LEN: usize = 2048;
 const SRATE: f32 = 44100.0;
-// set to 0.0 for pure frequency response mode. Not reccommended.
-// set to 0.25 for standard speakers
-// set to 0.5 for irregular speaker placement or odd rooms
-// set to 1.0 for absolute phase-only mode. Don't even try it.
-const PHASE_WEIGHT: f32 = 0.25;
-// set to 0.0 for purely equal-loudness contour. Small speakers.
-// set to 0.5 for typical speaker
-// set to 1.0 if you only care about bass. Lmao
-const BASS_PRIORITY: f32 = 0.5;
-// checks for fitness with a pure impulse response
-// determines high treble efficiently
-const TREBLE_PRIORITY: f32 = 0.25;
+// Priority of phase correction.
+// Usually, we can correct for phase w/o negatively impacting freq.
+// 0.0 if you legitimately don't care about phase.
+// Since freq. is steeper, 0.75 is a sane value.
+// values above 0.9 are likely to cause freq. distortion.
+const PHASE_WEIGHT: f32 = 0.75;
 
 #[derive(Debug)]
 pub struct AudioMatrix {
@@ -45,24 +41,28 @@ impl AudioMatrix {
     }
 
     fn process(&self, input: impl Iterator<Item = f32>) -> Vec<f32> {
-        let mut accum = vec![0.0_f32; self.size - 1];
         let mut output = vec![];
-        for samp in input {
-            let mut next_accum: Vec<f32> = vec![];
-            accum.push(samp);
-            for y in 0..self.size {
-                let mut sum = 0.0;
-                for x in 0..self.size {
-                    sum += self.get_weight(x, y) * accum[x];
+        unsafe {
+            no_denormals(|| {
+                let mut accum = vec![0.0_f32; self.size - 1];
+                for samp in input {
+                    let mut next_accum: Vec<f32> = vec![];
+                    accum.push(samp);
+                    for y in 0..self.size {
+                        let mut sum = 0.0;
+                        for x in 0..self.size {
+                            sum += self.get_weight(x, y) * accum[x];
+                        }
+                        next_accum.push(sum);
+                    }
+                    output.push(next_accum[0]);
+                    accum.clear();
+                    for i in 1..next_accum.len() {
+                        accum.push(next_accum[i]);
+                    }
                 }
-                next_accum.push(sum);
-            }
-            output.push(next_accum[0]);
-            accum.clear();
-            for i in 1..next_accum.len() {
-                accum.push(next_accum[i]);
-            }
-        }
+            })
+        };
         output
     }
 
@@ -80,16 +80,44 @@ impl AudioMatrix {
         }
 
         for (i, samp) in conv.iter().enumerate() {
+            let distance = ((i as i32) - (self.delay as i32)).abs() as f32;
             if i != self.delay {
-                rem += samp.abs() / peak;
+                rem += samp.abs() / peak / distance;
             }
         }
-        20.0 * rem / IMPULSE_LEN as f32
+        800.0 * rem / IMPULSE_LEN as f32
+    }
+}
+
+#[derive(Clone)]
+pub struct AmRemainder {
+    impulse: f32,
+    frequency: f32,
+    phase: f32,
+}
+
+impl std::fmt::Display for AmRemainder {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(
+            f,
+            "Impulse: {:.3}, Freq: {:.3}, Phase: {:.3}, Total: {:.4}",
+            self.impulse,
+            self.frequency,
+            self.phase,
+            self.value()
+        )
+    }
+}
+
+impl Remainder for AmRemainder {
+    fn value(&self) -> f32 {
+        self.frequency + PHASE_WEIGHT * (self.phase - self.frequency)
     }
 }
 
 impl Evolver for AudioMatrix {
     type Input = Vec<f32>;
+    type Rem = AmRemainder;
 
     fn breed(&self, other: &Self, weight: f32) -> Self {
         AudioMatrix {
@@ -104,7 +132,8 @@ impl Evolver for AudioMatrix {
         }
     }
 
-    fn mutate(&self, rem: f32) -> Self {
+    fn mutate(&self, rem: &AmRemainder) -> Self {
+        let rem = rem.value();
         let mut weights = self.weights.clone();
         let rand = |v| v + ((random::<f32>() - 0.5) * 2.0) * rem / 1.2_f32.powf(self.size as f32);
         let l = self.weights.len();
@@ -143,12 +172,8 @@ impl Evolver for AudioMatrix {
         }
     }
 
-    // fn remainder(&self, input: &Self::Input) -> Result<f32, ()> {
-    // }
-    //
-    fn remainder(&self, input: &Self::Input) -> f32 {
+    fn remainder(&self, input: &Self::Input) -> AmRemainder {
         let conv = self.filter_and_conv(input);
-
         let fft = Radix4::new(IMPULSE_LEN, FftDirection::Forward);
 
         let freqs = {
@@ -164,33 +189,41 @@ impl Evolver for AudioMatrix {
             buffer
         };
 
-        let mut rem = 0.0;
+        let mut amp_err = 0.0;
+        let mut phase_err = 0.0;
+        let freq_step = SRATE / 2.0 / IMPULSE_LEN as f32;
         for i in 1..freqs.len() {
-            let freq = SRATE * (i as f32) / 2.0 / IMPULSE_LEN as f32;
-            let loudness = (audio::a_weight(freq) + 30.0).max(0.0) / 30.0;
-            let bass_level = (1.0 - freq / 150.0).max(0.0) * 1000.0;
-            let prio = loudness + BASS_PRIORITY * (bass_level - loudness);
+            let freq = (i as f32) * freq_step;
+            let phase_target = (self.delay as f32 * ((i as f32) / IMPULSE_LEN as f32)) * 2.0 * PI;
+            let phase_target = 2.0 * PI - phase_target % (2.0 * PI);
+            // -50.0dB is what I will consider the floor of the noise weighting.
+            let prio = (audio::a_weight(freq) + 50.0).max(0.0) / 50.0;
             let (r, theta) = freqs[i].to_polar();
             if r.is_nan() {
-                rem += 50.0 * prio;
+                amp_err += 100.0;
+                phase_err += 100.0;
             } else {
-                //rem += weight * (r - 5.0).abs();
-                let db_diff = audio::to_db(r) - audio::to_db(5.0);
+                // let db_diff = audio::to_db(r) - audio::to_db(5.0);
+                let diff = (r - 5.0).abs();
                 // peaks that are overloud are double weighted
-                let amp_err = if db_diff < 0.0 {
-                    -db_diff / 4.0 * prio
+                amp_err += if diff < 0.0 {
+                    -diff * prio / 2.0
                 } else {
-                    db_diff / 2.0 * prio
+                    diff * prio / 2.0
                 };
-                let phase_err = prio * theta.abs() / std::f32::consts::PI / 2.0;
-                rem += amp_err + PHASE_WEIGHT * (phase_err - amp_err);
+                phase_err += 4.0
+                    * (phase_target - theta)
+                        .abs()
+                        .min((phase_target - theta - 2.0 * PI).abs())
+                    / PI;
+                //                dbg!(freq, theta, phase_target, phase_err);
             }
         }
-        rem = rem / IMPULSE_LEN as f32;
-        if TREBLE_PRIORITY > 0.0 {
-            let treble_rem = self.phase_remainder(&conv);
-            return rem + TREBLE_PRIORITY * (treble_rem - rem);
+
+        AmRemainder {
+            frequency: amp_err / IMPULSE_LEN as f32,
+            phase: phase_err / IMPULSE_LEN as f32,
+            impulse: self.phase_remainder(&conv),
         }
-        rem
     }
 }

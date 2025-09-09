@@ -1,18 +1,25 @@
 use rand::{random, random_bool, random_range};
+use rayon::prelude::*;
+use std::fmt::Display;
 
 // An evolve-avable piece of the genetic algorithm.
-pub trait Evolver {
-    type Input;
+pub trait Evolver: Sync + Send {
+    type Input: Sync + Send;
+    type Rem: Remainder;
 
     // Weight is how much of self/other to blend. 0.0 = self, 1.0 = other.
     fn breed(&self, other: &Self, weight: f32) -> Self;
     // Mutation rate is a number 0 through 1.
     // The mutation rate is scaled back with the average error rate.
-    fn mutate(&self, rate: f32) -> Self;
+    fn mutate(&self, rem: &Self::Rem) -> Self;
     // After a certain number of gens, we can add parameters
     fn grow(&self) -> Self;
     // Aka "Error".
-    fn remainder(&self, input: &Self::Input) -> f32;
+    fn remainder(&self, input: &Self::Input) -> Self::Rem;
+}
+
+pub trait Remainder: Sync + Send + Display + Clone {
+    fn value(&self) -> f32;
 }
 
 pub fn evolve<T: Evolver>(
@@ -34,7 +41,7 @@ pub fn evolve<T: Evolver>(
 
 struct PoolEntry<T: Evolver> {
     entry: T,
-    remainder: f32,
+    remainder: T::Rem,
 }
 
 struct GeneticAlgorithm<T: Evolver> {
@@ -53,7 +60,7 @@ impl<T: Evolver> GeneticAlgorithm<T> {
             peak_remainder: 0.0,
         };
         s.pool.push(s.new_entry(adam));
-        s.peak_remainder = s.pool[0].remainder;
+        s.peak_remainder = s.pool[0].remainder.value();
         s
     }
 
@@ -72,67 +79,72 @@ impl<T: Evolver> GeneticAlgorithm<T> {
             .iter()
             .map(|p| PoolEntry {
                 entry: p.entry.grow(),
-                remainder: p.remainder,
+                remainder: p.remainder.clone(),
             })
             .collect();
     }
 
-    fn generation(&mut self) -> f32 {
+    fn generation(&mut self) {
         let mut last_pool: Vec<PoolEntry<T>> = vec![];
         std::mem::swap(&mut self.pool, &mut last_pool);
         last_pool.sort_by_key(|a| {
-            if a.remainder.is_nan() {
-                100000
+            if a.remainder.value().is_nan() {
+                1000000
             } else {
-                (a.remainder * 99999.0) as i32
+                (a.remainder.value() * 99999.0) as i32
             }
         });
+        let best_rem = &last_pool[0].remainder;
+        let median_rem = &last_pool[last_pool.len() / 2].remainder;
         let random_index = || {
             let r = random_range(0..last_pool.len());
-            r >> random_range(0..4)
+            r >> random_range(2..self.max_pool.ilog2())
         };
 
         println!(" -- New Generation -- ");
-        println!(
-            "median remainder  {}",
-            last_pool[last_pool.len() / 2].remainder
-        );
-        println!("best remainder    {}", last_pool[0].remainder);
+        println!("median remainder  {}", median_rem);
+        println!("best remainder    {}", best_rem);
         println!("mutating and calc'ing remainders...");
 
-        let mut min_rem = f32::MAX;
-        self.pool = (0..self.max_pool)
+        self.pool = rayon::iter::repeat_n((), self.max_pool)
             .map(|_| {
                 let i = random_index();
                 let mutated = if last_pool.len() > 1 && random_bool(0.5) {
                     let j = random_index();
                     let (bred, remainder) = self.breed(&last_pool[i], &last_pool[j]);
-                    bred.mutate(remainder)
+                    bred.mutate(&remainder)
                 } else {
-                    let remainder = last_pool[i].remainder;
+                    let remainder = &last_pool[i].remainder;
                     last_pool[i].entry.mutate(remainder)
                 };
                 let entry = self.new_entry(mutated);
-                min_rem = entry.remainder.min(min_rem);
                 entry
             })
             .collect();
-
-        println!("best remainder: {}", min_rem);
-        min_rem
     }
 
     // returns minimum rem. of both inputs.
-    fn breed(&self, a: &PoolEntry<T>, b: &PoolEntry<T>) -> (T, f32) {
+    fn breed(&self, a: &PoolEntry<T>, b: &PoolEntry<T>) -> (T, T::Rem) {
         let cross_factor = random::<f32>() / 2.0 + 0.25;
         let bred = a.entry.breed(&b.entry, cross_factor);
-        return (bred, a.remainder.min(b.remainder));
+        let rem = if a.remainder.value() < b.remainder.value() {
+            a.remainder.clone()
+        } else {
+            b.remainder.clone()
+        };
+        return (bred, rem);
     }
 
     fn best(self) -> T {
         self.pool
             .into_iter()
-            .reduce(|acc, x| if acc.remainder < x.remainder { acc } else { x })
+            .reduce(|acc, x| {
+                if acc.remainder.value() < x.remainder.value() {
+                    acc
+                } else {
+                    x
+                }
+            })
             .unwrap()
             .entry
     }
