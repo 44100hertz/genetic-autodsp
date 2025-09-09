@@ -1,6 +1,6 @@
 use crate::audio;
 use crate::genetic::Evolver;
-use rand::{random, random_range};
+use rand::random;
 use rustfft::{Fft, FftDirection, algorithm::Radix4, num_complex::Complex};
 
 const IMPULSE_LEN: usize = 512;
@@ -20,17 +20,18 @@ const TREBLE_PRIORITY: f32 = 0.25;
 
 #[derive(Debug)]
 pub struct AudioMatrix {
-    weights: Vec<Vec<f32>>,
+    weights: Vec<f32>,
+    size: usize,
     delay: usize,
 }
 
 impl AudioMatrix {
     pub fn new(input: &Vec<f32>) -> Self {
         let peak = audio::find_peak(input);
-        dbg!(&peak);
         let s = Self {
             delay: peak.loc,
-            weights: vec![vec![peak.value]],
+            size: 1,
+            weights: vec![1.0],
         };
         s.grow()
     }
@@ -39,16 +40,20 @@ impl AudioMatrix {
         self.process(std::iter::once(1.0).chain(std::iter::repeat_n(0.0, IMPULSE_LEN - 1)))
     }
 
+    pub fn get_weight(&self, x: usize, y: usize) -> f32 {
+        self.weights[y * self.size + x]
+    }
+
     fn process(&self, input: impl Iterator<Item = f32>) -> Vec<f32> {
-        let mut accum = vec![0.0_f32; self.weights.len() - 1];
+        let mut accum = vec![0.0_f32; self.size - 1];
         let mut output = vec![];
         for samp in input {
             let mut next_accum: Vec<f32> = vec![];
             accum.push(samp);
-            for y in 0..self.weights.len() {
+            for y in 0..self.size {
                 let mut sum = 0.0;
-                for x in 0..self.weights.len() {
-                    sum += self.weights[y][x] * accum[x];
+                for x in 0..self.size {
+                    sum += self.get_weight(x, y) * accum[x];
                 }
                 next_accum.push(sum);
             }
@@ -91,42 +96,26 @@ impl Evolver for AudioMatrix {
             weights: self
                 .weights
                 .iter()
-                .enumerate()
-                .map(|(i, row)| {
-                    row.iter()
-                        .zip(other.weights[i].iter())
-                        .map(|(a, b)| a + weight * (b - a))
-                        .collect()
-                })
+                .zip(other.weights.iter())
+                .map(|(a, b)| a + weight * (b - a))
                 .collect(),
+            size: self.size,
             delay: self.delay,
         }
     }
 
     fn mutate(&self, rem: f32) -> Self {
         let mut weights = self.weights.clone();
-        let rand =
-            |v| v + ((random::<f32>() - 0.5) * 2.0) * rem / 1.2_f32.powf(self.weights.len() as f32);
+        let rand = |v| v + ((random::<f32>() - 0.5) * 2.0) * rem / 1.2_f32.powf(self.size as f32);
         let l = self.weights.len();
-        for y in 0..l {
-            for x in 0..l {
-                weights[y][x] = rand(weights[y][x]);
-            }
+        for i in 0..l {
+            weights[i] = rand(weights[i]);
         }
         Self {
             weights,
+            size: self.size,
             delay: self.delay,
         }
-        // let exp = self.weights.len() as f32;
-        // let rand = || ((random::<f32>() - 0.5) * 2.0).powf(exp) * rem / 20.0;
-        // AudioMatrix {
-        //     weights: self
-        //         .weights
-        //         .iter()
-        //         .map(|row| row.iter().map(|w| w + rand()).collect())
-        //         .collect(),
-        //     delay: self.delay,
-        // }
     }
 
     fn grow(&self) -> Self {
@@ -138,18 +127,18 @@ impl Evolver for AudioMatrix {
         // A [ 0 0 1 ] --> Append one to end of len-2
         // B [ 0 0 0 ]
         //
-        let len = self.weights.len() + 2;
-        let mut weights = self.weights.clone();
-        for w in weights.iter_mut() {
-            w.push(0.0);
-            w.push(0.0);
+        let size = self.size + 2;
+        let mut weights = vec![0.0_f32; size * size];
+        for y in 0..self.size {
+            for x in 0..self.size {
+                weights[y * size + x] = self.get_weight(x, y);
+            }
         }
-        weights.push(vec![0.0; len]);
-        weights.push(vec![0.0; len]);
-        weights[len - 2][len - 1] = 1.0;
+        weights[(size - 2) * size + size - 1] = 1.0;
 
         AudioMatrix {
             weights,
+            size,
             delay: self.delay + 1,
         }
     }
