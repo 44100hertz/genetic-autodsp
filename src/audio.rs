@@ -67,6 +67,14 @@ pub fn a_weight(f: f32) -> f32 {
     18.2 + 20.0 * ritu.log10()
 }
 
+pub fn to_db(a: f32) -> f32 {
+    a.log10() * 10.0
+}
+
+pub fn from_db(a: f32) -> f32 {
+    (a / 10.0).powf(10.0)
+}
+
 #[test]
 fn test_a_weight() {
     let expect: [(f32, f32); 21] = [

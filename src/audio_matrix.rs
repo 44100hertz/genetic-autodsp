@@ -3,9 +3,9 @@ use crate::genetic::Evolver;
 use rand::{random, random_range};
 use rustfft::{Fft, FftDirection, algorithm::Radix4, num_complex::Complex};
 
-const IMPULSE_LEN: usize = 512;
+const IMPULSE_LEN: usize = 1024;
 const SRATE: f32 = 44100.0;
-const PHASE_WEIGHT: f32 = 1.0;
+const PHASE_WEIGHT: f32 = 0.5;
 
 #[derive(Debug)]
 pub struct AudioMatrix {
@@ -164,16 +164,24 @@ impl Evolver for AudioMatrix {
 
         let mut rem = 0.0;
         for i in 1..freqs.len() {
-            let freq = SRATE / (IMPULSE_LEN as f32) * (i as f32) / 2.0;
-            let weight = (audio::a_weight(freq) + 100.0) / 200.0 / IMPULSE_LEN as f32;
+            let freq = SRATE * (i as f32) / 2.0 / IMPULSE_LEN as f32;
+            let weight = (audio::a_weight(freq) + 100.0) / 200.0;
             let (r, theta) = freqs[i].to_polar();
             if r.is_nan() {
                 rem += 50.0 * weight;
             } else {
-                rem += weight * (r - 5.0).abs();
-                rem += PHASE_WEIGHT * weight * (theta).abs() / std::f32::consts::PI / 2.0;
+                //rem += weight * (r - 5.0).abs();
+                let db_diff = audio::to_db(r) - audio::to_db(5.0);
+                // peaks that are overloud are quadruple weighted
+                let amp_err = if db_diff < 0.0 {
+                    -db_diff / 2.0
+                } else {
+                    db_diff * 2.0
+                };
+                let phase_err = theta.abs() / std::f32::consts::PI / 2.0;
+                rem += weight * (amp_err + PHASE_WEIGHT * (phase_err - amp_err));
             }
         }
-        rem
+        rem / IMPULSE_LEN as f32
     }
 }
